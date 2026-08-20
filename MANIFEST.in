@@ -1,3 +1,4 @@
-recursive-include passerelle_imio_focus/*
+recursive-include passerelle_imio_focus *.py
 include MANIFEST.in
-include README
+include README.md
+include LICENSE
