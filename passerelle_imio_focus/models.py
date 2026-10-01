@@ -1,8 +1,8 @@
 import base64
 import datetime
-import hashlib
 import json
 import re
+import time
 import urllib.parse
 import uuid
 from zoneinfo import ZoneInfo
@@ -14,19 +14,41 @@ from passerelle.utils.jsonresponse import APIError
 from passerelle.utils.http_authenticators import TokenAuth
 
 
-class ScopedTokenAuth(TokenAuth):
-    """TokenAuth qui distingue les tokens par scope dans la clé de cache
-    (le TokenAuth de base ne tient pas compte du scope, d'où des collisions
-    entre un token sans scope et un token scopé sur le même token_url)."""
-
-    def get_cache_key(self):
-        scope = (self.request_args.get("data") or {}).get("scope", "")
-        return super().get_cache_key() + ":" + hashlib.sha256(scope.encode()).hexdigest()
-
-
 _BRUSSELS_TZ = ZoneInfo("Europe/Brussels")
 # datetime ISO sans information de fuseau (ni 'Z' ni offset)
 _NAIVE_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?$")
+
+
+def _coerce_bool(value):
+    """Booléen envoyé en chaîne par w.c.s. ("true"/"false") → booléen JSON."""
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "oui"):
+            return True
+        if lowered in ("false", "0", "no", "non", ""):
+            return False
+    return value
+
+
+def _coerce_int(value):
+    """Nombre envoyé en chaîne par w.c.s. ("500") → entier."""
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return value
+
+
+def _json_body(response):
+    """Corps JSON d'une réponse Focus, parfois double-encodé (une chaîne JSON)."""
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text
+    if isinstance(body, str):
+        try:
+            return json.loads(body)
+        except ValueError:
+            pass
+    return body
 
 
 def localize_brussels_datetimes(value):
@@ -186,7 +208,7 @@ class Focus(BaseResource):
     tenant = models.CharField(
         max_length=255,
         blank=True,
-        verbose_name="Tenant",
+        verbose_name = "Tenant",
     )
 
     provider = models.CharField(
@@ -213,13 +235,6 @@ class Focus(BaseResource):
     # L'environnement d'intégration Focus peut être lent à répondre : on relève
     # le timeout par défaut (sinon 5s) appliqué à tous les appels via self.requests.
     requests_timeout = 30
-
-    # Scopes de l'API Focus Upload (fileupload/v1), distincts des scopes oo-app.
-    FILEUPLOAD_SCOPES = (
-        "fileupload.uploads/:uploadid/upload_location.get "
-        "fileupload.uploads/:id/blob.put "
-        "fileupload.uploads/:uploadid.get"
-    )
 
     class Meta:
         verbose_name = "Connecteur Focus"
@@ -364,17 +379,7 @@ class Focus(BaseResource):
                 "Focus a refusé la lecture du happening (HTTP %s)" % response.status_code,
                 data=error_body,
             )
-        try:
-            happening = response.json()
-        except ValueError:
-            happening = response.text
-        # Focus peut renvoyer un JSON double-encodé (une chaîne JSON) : on la re-parse.
-        if isinstance(happening, str):
-            try:
-                happening = json.loads(happening)
-            except ValueError:
-                pass
-        return {"data": happening}
+        return {"data": _json_body(response)}
 
     @endpoint(
         name="add-attachment",
@@ -406,10 +411,13 @@ class Focus(BaseResource):
 
         # WCS envoie un champ fichier comme un objet {filename, content_type, content}
         # (base64 dans 'content') plutôt qu'une simple chaîne : on l'extrait alors.
+        mime_type = data.get("mime_type")
         if isinstance(pdf_base64, dict):
             file_obj = pdf_base64
             if not filename:
                 filename = file_obj.get("filename")
+            if not mime_type:
+                mime_type = file_obj.get("content_type")
             pdf_base64 = (
                 file_obj.get("content")
                 or file_obj.get("b64_content")
@@ -434,7 +442,7 @@ class Focus(BaseResource):
             json={
                 "id": str(data.get("id") or uuid.uuid4().hex),
                 "fileName": filename or "demande.pdf",
-                "mimeType": "application/pdf",
+                "mimeType": mime_type or "application/pdf",
                 "description": data.get("description", ""),
                 "type": data.get("type", "plan"),
                 "author": data.get("author", ""),
@@ -450,120 +458,422 @@ class Focus(BaseResource):
                 "Focus a refusé la demande de handler (HTTP %s)" % handler_resp.status_code,
                 data=error_body,
             )
-        try:
-            handler = handler_resp.json()
-        except ValueError:
-            handler = handler_resp.text
-        # Focus renvoie un JSON double-encodé (une chaîne JSON) : on la re-parse.
-        if isinstance(handler, str):
-            try:
-                handler = json.loads(handler)
-            except ValueError:
-                pass
+        handler = _json_body(handler_resp)
 
-        # Le handler.id (sous-objet "handler") est l'uploadId de l'API Focus Upload.
-        handler_obj = handler.get("handler") if isinstance(handler, dict) else None
+        # Étape 2 : échanger le handler contre un ticket d'upload auprès de l'API
+        # media. Le corps attendu est la réponse complète de l'étape 1, et la
+        # réponse porte le fileupload.id — le seul identifiant que fileupload/v1
+        # accepte (le handler.id, opaque, n'en est pas un).
+        fileupload_resp = self.requests.post(
+            f"{self.url_tenant}media/v1/attachments/file_upload",
+            json=handler,
+        )
+        if not fileupload_resp.ok:
+            raise APIError(
+                "Focus a refusé la création du ticket d'upload (HTTP %s)"
+                % fileupload_resp.status_code,
+                data={"focus_error": _json_body(fileupload_resp), "handler": handler},
+            )
+        fileupload = _json_body(fileupload_resp)
         upload_id = None
-        if isinstance(handler_obj, dict):
-            upload_id = handler_obj.get("id") or handler_obj.get("handler_id")
-        elif isinstance(handler_obj, str):
-            upload_id = handler_obj
-        if not upload_id and isinstance(handler, dict):
-            for key in ("handler_id", "handlerId", "id"):
-                v = handler.get(key)
-                if isinstance(v, str) and v:
-                    upload_id = v
-                    break
+        if isinstance(fileupload, dict):
+            upload_id = (fileupload.get("fileupload") or {}).get("id")
         if not upload_id:
-            return {
-                "status": "handler_only",
-                "message": "uploadId (handler.id) introuvable ; sous-objet handler ci-dessous.",
-                "handler_inner": handler_obj,
-                "handler_response": handler,
-            }
+            raise APIError(
+                "fileupload.id absent de la réponse de l'API media",
+                data={"media_response": fileupload},
+            )
+        quoted_upload_id = urllib.parse.quote(str(upload_id), safe="")
 
-        # Étape 2 : récupérer une URL d'upload signée (valable 60 s) auprès de
-        # l'API Focus Upload (fileupload/v1). uploadId = fileId (UUID propre,
-        # récupérable via get-happening) si fourni, sinon handler.id. Token scopé
-        # par ressource (placeholders :uploadid / :id substitués par l'uploadId).
-        #
-        # TODO (upload bloqué — en attente réponse support Focus) :
-        #   L'auth est résolue (token client_credentials scopé par ressource avec
-        #   un UUID substitué : on est passé de 401 à 404). Reste à obtenir le BON
-        #   uploadId : le fileId du happening donne 404 (pas d'upload pour cet id),
-        #   et le handler.id opaque est inutilisable dans un scope.
-        #   Il manque probablement une étape de CRÉATION d'upload (cf.
-        #   uploadfile.yml : POST /uploads/multipartupload/... ) qui renverrait un
-        #   uploadId UUID, à insérer ICI avant le GET upload_location.
-        upload_resource_id = data.get("file_id") or upload_id
-        scope = (
-            self.FILEUPLOAD_SCOPES
-            .replace(":uploadid", upload_resource_id)
-            .replace(":id", upload_resource_id)
-        )
-        fileupload_auth = ScopedTokenAuth(
-            session=self.requests,
-            token_url=self.url_token,
-            auth=None,
-            data={
-                "grant_type": "client_credentials",
-                "client_id": self.client_id,
-                "client_secret": self.secret_id,
-                "scope": scope,
-            },
-        )
+        # Étape 3 : URL d'upload signée, valable 60 secondes.
         loc_resp = self.requests.get(
-            f"{self.url_fileupload}/uploads/{urllib.parse.quote(upload_resource_id, safe='')}/upload_location",
-            auth=fileupload_auth,
+            f"{self.url_fileupload}/uploads/{quoted_upload_id}/upload_location",
         )
         if not loc_resp.ok:
-            try:
-                loc_error = loc_resp.json()
-            except ValueError:
-                loc_error = loc_resp.text
-            granted_scope = None
-            try:
-                token_header = fileupload_auth.fetch_token_header()
-                jwt_payload = token_header.split(" ", 1)[1].split(".")[1]
-                jwt_payload += "=" * (-len(jwt_payload) % 4)
-                claims = json.loads(base64.urlsafe_b64decode(jwt_payload))
-                granted_scope = claims.get("scope") or claims.get("scopes") or claims.get("scp")
-            except Exception:
-                pass
             raise APIError(
                 "Échec récupération de l'upload_location (HTTP %s)" % loc_resp.status_code,
-                data={
-                    "focus_error": loc_error,
-                    "upload_resource_id": upload_resource_id,
-                    "granted_scope": granted_scope,
-                },
+                data={"focus_error": _json_body(loc_resp), "upload_id": upload_id},
             )
-        try:
-            location = (loc_resp.json() or {}).get("location")
-        except ValueError:
-            location = None
+        location = None
+        loc_body = _json_body(loc_resp)
+        if isinstance(loc_body, dict):
+            location = loc_body.get("location")
         if not location:
-            raise APIError("upload_location absente de la réponse", data=loc_resp.text)
-        # La location renvoyée est relative au host api-gateway.
-        if not location.startswith("http"):
-            location = urllib.parse.urljoin(self.url, location)
+            raise APIError("upload_location absente de la réponse", data=loc_body)
 
-        # Étape 3 : PUT du binaire en application/octet-stream (multipart non
-        # supporté). L'URL est signée (expires + signature) : pas de Bearer.
+        # Étape 4 : PUT du binaire (multipart non supporté). La location renvoyée
+        # par Focus est inexploitable telle quelle : ses trois premiers fragments
+        # (api/v1/<tenant>) sont à retirer, le reste se greffe sur fileupload/v1.
+        # L'URL est signée (expires + signature) mais le token reste exigé.
+        parsed_location = urllib.parse.urlsplit(location)
+        upload_path = "/".join(parsed_location.path.strip("/").split("/")[3:])
+        upload_url = f"{self.url_fileupload}/{upload_path}"
+        if parsed_location.query:
+            upload_url += "?" + parsed_location.query
         put_resp = self.requests.put(
-            location,
+            upload_url,
             data=pdf_bytes,
             headers={"Content-Type": "application/octet-stream"},
-            auth=None,
         )
         if not put_resp.ok:
             raise APIError(
                 "Échec de l'upload du binaire (HTTP %s)" % put_resp.status_code,
-                data=put_resp.text,
+                data={"focus_error": put_resp.text, "upload_url": upload_url},
+            )
+
+        # Étape 5 : le PUT répond 202, le traitement est donc asynchrone — on
+        # attend que le ticket passe à "completed" au lieu de lire un état
+        # intermédiaire et de conclure trop vite que tout s'est bien passé.
+        state = None
+        failure = None
+        for attempt in range(5):
+            if attempt:
+                time.sleep(0.5)
+            status_resp = self.requests.get(f"{self.url_fileupload}/uploads/{quoted_upload_id}")
+            if not status_resp.ok:
+                continue
+            status_body = _json_body(status_resp)
+            if not isinstance(status_body, dict):
+                continue
+            state = status_body.get("state")
+            failure = status_body.get("failure")
+            if failure or state == "completed":
+                break
+        if failure:
+            raise APIError(
+                "Focus signale un échec de l'upload",
+                data={"upload_id": upload_id, "failure": failure},
+            )
+        if state != "completed":
+            raise APIError(
+                "Focus n'a pas confirmé l'upload (state=%s)" % state,
+                data={"upload_id": upload_id, "state": state},
             )
         return {
             "status": "ok",
             "upload_id": upload_id,
-            "upload_location": location,
+            "upload_url": upload_url,
             "upload_status": put_resp.status_code,
+            "state": state,
         }
+
+    # --- Demandes d'avis ---------------------------------------------------
+
+    # Choix proposés à l'avis quand l'appelant n'en fournit pas. Les `value`
+    # sont libres côté Focus : c'est ce qui revient dans advice.advice.
+    DEFAULT_ADVICE_OPTIONS = [
+        {"label": "Favorable", "value": "positive"},
+        {"label": "Défavorable", "value": "negative"},
+    ]
+
+    @endpoint(
+        name="create-advice-request",
+        methods=["post"],
+        perm="can_access",
+        description="Demander un avis sur un happening",
+        long_description=(
+            "advice_request_id est choisi par l'appelant : il identifie la demande et rend "
+            "l'appel idempotent (si l'id est déjà pris, Focus répond 409 et l'endpoint "
+            'renvoie status="already_exists" plutôt qu'"'"'une erreur). Corps : {"type": '
+            '"Avis police", "options": [{"label": …, "value": …, "fields": […]}], '
+            '"attachments": {"allowedTypes": ["PDF"], "maxAmount": 5}}. Sans "options", '
+            "Favorable/Défavorable sont proposés."
+        ),
+        display_order=4,
+        display_category="Avis",
+        parameters={
+            "external_id": {
+                "description": "Identifiant externe du happening",
+                "example_value": "TEST-001",
+            },
+            "advice_request_id": {
+                "description": "Identifiant de la demande d'avis, choisi par l'appelant",
+                "example_value": "avis-police-001",
+            },
+        },
+    )
+    def create_advice_request(self, request, external_id, advice_request_id):
+        try:
+            data = json.loads(request.body) if request.body else {}
+        except ValueError as e:
+            raise APIError("could not decode body to json: %s" % e, http_status=400)
+
+        advice_type = data.get("type")
+        if not advice_type:
+            raise APIError("missing 'type'", http_status=400)
+        options = data.get("options") or self.DEFAULT_ADVICE_OPTIONS
+        if not isinstance(options, list) or len(options) < 2:
+            raise APIError(
+                "'options' doit être une liste d'au moins deux choix",
+                data={"received": options},
+                http_status=400,
+            )
+        for option in options:
+            if not isinstance(option, dict) or not option.get("label") or not option.get("value"):
+                raise APIError(
+                    "chaque option attend 'label' et 'value'",
+                    data={"received": option},
+                    http_status=400,
+                )
+            # w.c.s. envoie "true" et "500" en chaînes, Focus attend un booléen
+            # et un nombre : on rétablit les types plutôt que de récolter un 422.
+            for field in option.get("fields") or []:
+                if not isinstance(field, dict):
+                    continue
+                if "required" in field:
+                    field["required"] = _coerce_bool(field["required"])
+                if "maxLength" in field:
+                    field["maxLength"] = _coerce_int(field["maxLength"])
+        payload = {"type": advice_type, "options": options}
+        attachments = data.get("attachments")
+        if attachments:
+            if isinstance(attachments, dict) and "maxAmount" in attachments:
+                attachments["maxAmount"] = _coerce_int(attachments["maxAmount"])
+            payload["attachments"] = attachments
+
+        response = self.requests.put(
+            f"{self.url_oo_app}/happenings/{self.provider}/{external_id}"
+            f"/adviceRequests/{advice_request_id}",
+            json=payload,
+        )
+        # 409 : une demande porte déjà cet id — l'appel est rejouable sans dégât.
+        if response.status_code == 409:
+            return {"status": "already_exists", "advice_request_id": advice_request_id}
+        if not response.ok:
+            raise APIError(
+                "Focus a refusé la demande d'avis (HTTP %s)" % response.status_code,
+                data={"focus_error": _json_body(response), "sent_payload": payload},
+            )
+        return {"status": "created", "advice_request_id": advice_request_id}
+
+    @endpoint(
+        name="get-unconfirmed-advices",
+        methods=["get"],
+        perm="can_access",
+        description="Lister les avis rendus mais pas encore confirmés",
+        long_description=(
+            "Renvoie les demandes d'avis dont l'avis est disponible. Une référence y reste "
+            "tant que confirm-advice n'a pas été appelé : le relevé est donc rejouable."
+        ),
+        display_order=5,
+        display_category="Avis",
+    )
+    def get_unconfirmed_advices(self, request):
+        response = self.requests.get(
+            f"{self.url_oo_app}/happenings/{self.provider}/advices/unconfirmed",
+        )
+        if not response.ok:
+            raise APIError(
+                "Focus a refusé la liste des avis (HTTP %s)" % response.status_code,
+                data=_json_body(response),
+            )
+        body = _json_body(response)
+        references = body.get("references") if isinstance(body, dict) else None
+        return {
+            "data": [
+                {
+                    "external_id": reference.get("id"),
+                    "advice_request_id": reference.get("adviceRequestKey"),
+                }
+                for reference in (references or [])
+                if isinstance(reference, dict)
+            ]
+        }
+
+    @endpoint(
+        name="get-advice",
+        methods=["get"],
+        perm="can_access",
+        description="Lire un avis",
+        long_description=(
+            "Renvoie l'avis et son confirmation_token. Ce token est à repasser à "
+            "confirm-advice : il verrouille la version lue, et Focus refuse la "
+            "confirmation (409) si l'avis a changé entre-temps."
+        ),
+        display_order=6,
+        display_category="Avis",
+        parameters={
+            "external_id": {
+                "description": "Identifiant externe du happening",
+                "example_value": "TEST-001",
+            },
+            "advice_request_id": {
+                "description": "Identifiant de la demande d'avis",
+                "example_value": "avis-police-001",
+            },
+        },
+    )
+    def get_advice(self, request, external_id, advice_request_id):
+        response = self.requests.get(
+            f"{self.url_oo_app}/happenings/{self.provider}/{external_id}"
+            f"/adviceRequests/{advice_request_id}/advice",
+        )
+        if not response.ok:
+            raise APIError(
+                "Focus a refusé la lecture de l'avis (HTTP %s)" % response.status_code,
+                data=_json_body(response),
+            )
+        body = _json_body(response)
+        if not isinstance(body, dict):
+            raise APIError("réponse inattendue de Focus", data=body)
+        advice = body.get("advice") or {}
+        return {
+            "data": {
+                "confirmation_token": body.get("confirmationToken"),
+                "author": advice.get("author"),
+                "advice_time": advice.get("adviceTime"),
+                "advice": advice.get("advice"),
+                "fields": advice.get("fields") or {},
+                "attachments": [
+                    {
+                        "name": attachment.get("name"),
+                        "description": attachment.get("description"),
+                        "attachment_id": attachment.get("attachmentId"),
+                    }
+                    for attachment in (advice.get("attachments") or [])
+                    if isinstance(attachment, dict)
+                ],
+            }
+        }
+
+    @endpoint(
+        name="get-advice-attachment",
+        methods=["get"],
+        perm="can_access",
+        description="Récupérer une pièce jointe d'un avis",
+        long_description=(
+            "Renvoie le fichier sous la forme attendue par un champ fichier w.c.s. "
+            "(filename, content_type, content en base64). attachment_id et filename "
+            "proviennent de get-advice."
+        ),
+        display_order=7,
+        display_category="Avis",
+        parameters={
+            "external_id": {
+                "description": "Identifiant externe du happening",
+                "example_value": "TEST-001",
+            },
+            "advice_request_id": {
+                "description": "Identifiant de la demande d'avis",
+                "example_value": "avis-police-001",
+            },
+            "attachment_id": {
+                "description": "Identifiant de la pièce jointe (donné par get-advice)",
+                "example_value": "550e8400-e29b-41d4-a716-446655440000",
+            },
+            "filename": {
+                "description": "Nom de fichier à renvoyer (par défaut celui de l'avis)",
+                "example_value": "rapport.pdf",
+            },
+        },
+    )
+    def get_advice_attachment(
+        self, request, external_id, advice_request_id, attachment_id, filename=None
+    ):
+        # Contrairement à l'envoi de pièces jointes, Focus renvoie ici le binaire
+        # directement : pas d'URL signée ni de ticket d'upload.
+        response = self.requests.get(
+            f"{self.url_oo_app}/happenings/{self.provider}/{external_id}"
+            f"/adviceRequests/{advice_request_id}/advice/attachments/{attachment_id}",
+        )
+        if not response.ok:
+            raise APIError(
+                "Focus a refusé la pièce jointe (HTTP %s)" % response.status_code,
+                data={"focus_error": response.text, "attachment_id": attachment_id},
+            )
+        return {
+            "data": {
+                "filename": filename or attachment_id,
+                "content_type": response.headers.get(
+                    "Content-Type", "application/octet-stream"
+                ),
+                "content": base64.b64encode(response.content).decode(),
+            }
+        }
+
+    @endpoint(
+        name="confirm-advice",
+        methods=["post"],
+        perm="can_access",
+        description="Confirmer la prise en compte d'un avis",
+        long_description=(
+            "À appeler une fois l'avis enregistré côté w.c.s. : la référence disparaît "
+            'alors de get-unconfirmed-advices. Corps : {"confirmation_token": "…"} tel que '
+            "renvoyé par get-advice."
+        ),
+        display_order=8,
+        display_category="Avis",
+        parameters={
+            "external_id": {
+                "description": "Identifiant externe du happening",
+                "example_value": "TEST-001",
+            },
+            "advice_request_id": {
+                "description": "Identifiant de la demande d'avis",
+                "example_value": "avis-police-001",
+            },
+        },
+    )
+    def confirm_advice(self, request, external_id, advice_request_id):
+        try:
+            data = json.loads(request.body) if request.body else {}
+        except ValueError as e:
+            raise APIError("could not decode body to json: %s" % e, http_status=400)
+        token = data.get("confirmation_token") or data.get("confirmationToken")
+        if not token:
+            raise APIError("missing 'confirmation_token'", http_status=400)
+
+        response = self.requests.post(
+            f"{self.url_oo_app}/happenings/{self.provider}/{external_id}"
+            f"/adviceRequests/{advice_request_id}/confirmAdvice",
+            json={"confirmationToken": token},
+        )
+        # 409 : l'avis a changé depuis la lecture — le token ne vaut plus rien.
+        if response.status_code == 409:
+            raise APIError(
+                "l'avis a changé depuis sa lecture : rappeler get-advice pour obtenir "
+                "un nouveau confirmation_token avant de confirmer",
+                data=_json_body(response),
+            )
+        if not response.ok:
+            raise APIError(
+                "Focus a refusé la confirmation (HTTP %s)" % response.status_code,
+                data=_json_body(response),
+            )
+        return {"status": "confirmed", "advice_request_id": advice_request_id}
+
+    @endpoint(
+        name="repeal-advice-request",
+        methods=["post"],
+        perm="can_access",
+        description="Annuler une demande d'avis",
+        long_description=(
+            "À appeler quand la demande est abandonnée côté w.c.s., pour que l'avis ne "
+            "soit plus attendu côté Focus."
+        ),
+        display_order=9,
+        display_category="Avis",
+        parameters={
+            "external_id": {
+                "description": "Identifiant externe du happening",
+                "example_value": "TEST-001",
+            },
+            "advice_request_id": {
+                "description": "Identifiant de la demande d'avis",
+                "example_value": "avis-police-001",
+            },
+        },
+    )
+    def repeal_advice_request(self, request, external_id, advice_request_id):
+        response = self.requests.post(
+            f"{self.url_oo_app}/happenings/{self.provider}/{external_id}"
+            f"/adviceRequests/{advice_request_id}/repeal",
+            json={},
+        )
+        if not response.ok:
+            raise APIError(
+                "Focus a refusé l'annulation de la demande d'avis (HTTP %s)"
+                % response.status_code,
+                data=_json_body(response),
+            )
+        return {"status": "repealed", "advice_request_id": advice_request_id}
