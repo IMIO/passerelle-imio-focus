@@ -311,7 +311,11 @@ class Focus(BaseResource):
         long_description=(
             "external_id (paramètre d'URL) obligatoire pour les deux méthodes. "
             "POST : crée le happening (l'external_id est injecté dans happening.externalId). "
-            "PATCH : met à jour le happening (corps partiel accepté)."
+            "PATCH : met à jour le happening. Pas de mise à jour partielle : providerData "
+            "doit être renvoyé complet (id, general et ses 7 champs, contact, location, "
+            "audience, hindrance, mobility, activities, securityAndServices) et remplace "
+            "l'existant. Le bloc happening est facultatif ; externalId et "
+            "externalReference y sont interdits."
         ),
         display_order=2,
         display_category="Happenings",
