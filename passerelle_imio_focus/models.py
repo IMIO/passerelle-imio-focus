@@ -194,6 +194,35 @@ def purge_empty_values(value):
     return value
 
 
+def normalize_unconfirmed_advices(body):
+    """Ramène la réponse de advices/unconfirmed à une liste de références
+    {external_id, advice_request_id, status}.
+
+    Deux formats coexistent (constaté le 2026-11-30) :
+    - le swagger décrit {"references": [{"id", "adviceRequestKey"}]} ;
+    - l'intégration renvoie [{"externalId", "externalAdviceId", "status"}].
+    Les deux sont acceptés tant que Focus n'a pas indiqué lequel fait foi.
+    Tout autre format lève une erreur : renvoyer une liste vide ferait croire
+    au workflow qu'aucun avis n'attend, ce qui est pire qu'un échec visible."""
+    if isinstance(body, list):
+        references = body
+    elif isinstance(body, dict) and isinstance(body.get("references"), list):
+        references = body["references"]
+    else:
+        raise APIError("format inattendu de la liste des avis Focus", data=body)
+    return [
+        {
+            "external_id": reference.get("externalId", reference.get("id")),
+            "advice_request_id": reference.get(
+                "externalAdviceId", reference.get("adviceRequestKey")
+            ),
+            "status": reference.get("status"),
+        }
+        for reference in references
+        if isinstance(reference, dict)
+    ]
+
+
 class Focus(BaseResource):
     """
     Connecteur iMio - Focus
@@ -229,8 +258,21 @@ class Focus(BaseResource):
         verbose_name="Secret ID",
     )
 
+    token_url = models.URLField(
+        max_length=255,
+        blank=True,
+        verbose_name="URL du token",
+        help_text=(
+            "Laisser vide pour utiliser la route OIDC de l'hôte de l'URL : "
+            "https://<hôte>/authentication/oidc/token"
+        ),
+    )
+
     api_description = "Connecteur iMio - Focus"
     category = "Connecteurs iMio"
+
+    # Identifiant improbable utilisé par check_status pour sonder l'API.
+    STATUS_PROBE_ID = "__passerelle_status_check__"
 
     # L'environnement d'intégration Focus peut être lent à répondre : on relève
     # le timeout par défaut (sinon 5s) appliqué à tous les appels via self.requests.
@@ -243,9 +285,18 @@ class Focus(BaseResource):
     def url_api(self):
         return self.url + "api/"
 
+    # Route d'authentification OIDC, servie à la racine de l'hôte, hors de
+    # l'api-gateway (nouvelle authentification Focus annoncée le 16/11/2026).
+    OIDC_TOKEN_PATH = "/authentication/oidc/token"
+
     @property
     def url_token(self):
-        return self.url + "token"
+        # L'ancienne route ({url}token, sous l'api-gateway) est abandonnée :
+        # sans URL explicite, on dérive la route OIDC de l'hôte de l'URL de l'API.
+        if self.token_url:
+            return self.token_url
+        parsed_url = urllib.parse.urlsplit(self.url)
+        return f"{parsed_url.scheme}://{parsed_url.netloc}{self.OIDC_TOKEN_PATH}"
 
     @property
     def url_fileupload(self):
@@ -276,12 +327,18 @@ class Focus(BaseResource):
         )
 
     def check_status(self):
-        # Focus n'expose pas d'endpoint de santé dédié : on sonde le GET le plus
-        # léger (advices/unconfirmed), qui valide d'un coup l'URL, le tenant,
-        # le token (auth) et le provider. raise_for_status() lève si KO.
+        # Focus n'expose pas d'endpoint de santé dédié : on sonde la lecture d'un
+        # happening dont l'identifiant n'existe pas. Le 404 attendu prouve que
+        # l'URL, le tenant, le provider et le token sont bons — tout autre code
+        # signale un vrai problème.
+        # (advices/unconfirmed servait de sonde auparavant, mais il dépend des
+        # scopes d'avis, accordés séparément : sans eux, son 401 marquait le
+        # connecteur en erreur alors que les happenings fonctionnaient.)
         response = self.requests.get(
-            f"{self.url_oo_app}/happenings/{self.provider}/advices/unconfirmed",
+            f"{self.url_oo_app}/happenings/{self.provider}/{self.STATUS_PROBE_ID}",
         )
+        if response.status_code == 404:
+            return
         response.raise_for_status()
 
     @endpoint(
@@ -292,7 +349,11 @@ class Focus(BaseResource):
         long_description=(
             "external_id (paramètre d'URL) obligatoire pour les deux méthodes. "
             "POST : crée le happening (l'external_id est injecté dans happening.externalId). "
-            "PATCH : met à jour le happening (corps partiel accepté)."
+            "PATCH : met à jour le happening. Pas de mise à jour partielle : providerData "
+            "doit être renvoyé complet (id, general et ses 7 champs, contact, location, "
+            "audience, hindrance, mobility, activities, securityAndServices) et remplace "
+            "l'existant. Le bloc happening est facultatif ; externalId et "
+            "externalReference y sont interdits."
         ),
         display_order=2,
         display_category="Happenings",
@@ -667,18 +728,7 @@ class Focus(BaseResource):
                 "Focus a refusé la liste des avis (HTTP %s)" % response.status_code,
                 data=_json_body(response),
             )
-        body = _json_body(response)
-        references = body.get("references") if isinstance(body, dict) else None
-        return {
-            "data": [
-                {
-                    "external_id": reference.get("id"),
-                    "advice_request_id": reference.get("adviceRequestKey"),
-                }
-                for reference in (references or [])
-                if isinstance(reference, dict)
-            ]
-        }
+        return {"data": normalize_unconfirmed_advices(_json_body(response))}
 
     @endpoint(
         name="get-advice",
