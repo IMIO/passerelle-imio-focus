@@ -271,6 +271,9 @@ class Focus(BaseResource):
     api_description = "Connecteur iMio - Focus"
     category = "Connecteurs iMio"
 
+    # Identifiant improbable utilisé par check_status pour sonder l'API.
+    STATUS_PROBE_ID = "__passerelle_status_check__"
+
     # L'environnement d'intégration Focus peut être lent à répondre : on relève
     # le timeout par défaut (sinon 5s) appliqué à tous les appels via self.requests.
     requests_timeout = 30
@@ -324,12 +327,18 @@ class Focus(BaseResource):
         )
 
     def check_status(self):
-        # Focus n'expose pas d'endpoint de santé dédié : on sonde le GET le plus
-        # léger (advices/unconfirmed), qui valide d'un coup l'URL, le tenant,
-        # le token (auth) et le provider. raise_for_status() lève si KO.
+        # Focus n'expose pas d'endpoint de santé dédié : on sonde la lecture d'un
+        # happening dont l'identifiant n'existe pas. Le 404 attendu prouve que
+        # l'URL, le tenant, le provider et le token sont bons — tout autre code
+        # signale un vrai problème.
+        # (advices/unconfirmed servait de sonde auparavant, mais il dépend des
+        # scopes d'avis, accordés séparément : sans eux, son 401 marquait le
+        # connecteur en erreur alors que les happenings fonctionnaient.)
         response = self.requests.get(
-            f"{self.url_oo_app}/happenings/{self.provider}/advices/unconfirmed",
+            f"{self.url_oo_app}/happenings/{self.provider}/{self.STATUS_PROBE_ID}",
         )
+        if response.status_code == 404:
+            return
         response.raise_for_status()
 
     @endpoint(
