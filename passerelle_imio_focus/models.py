@@ -229,6 +229,16 @@ class Focus(BaseResource):
         verbose_name="Secret ID",
     )
 
+    token_url = models.URLField(
+        max_length=255,
+        blank=True,
+        verbose_name="URL du token",
+        help_text=(
+            "Laisser vide pour utiliser la route OIDC de l'hôte de l'URL : "
+            "https://<hôte>/authentication/oidc/token"
+        ),
+    )
+
     api_description = "Connecteur iMio - Focus"
     category = "Connecteurs iMio"
 
@@ -243,9 +253,18 @@ class Focus(BaseResource):
     def url_api(self):
         return self.url + "api/"
 
+    # Route d'authentification OIDC, servie à la racine de l'hôte, hors de
+    # l'api-gateway (nouvelle authentification Focus annoncée le 16/11/2026).
+    OIDC_TOKEN_PATH = "/authentication/oidc/token"
+
     @property
     def url_token(self):
-        return self.url + "token"
+        # L'ancienne route ({url}token, sous l'api-gateway) est abandonnée :
+        # sans URL explicite, on dérive la route OIDC de l'hôte de l'URL de l'API.
+        if self.token_url:
+            return self.token_url
+        parsed_url = urllib.parse.urlsplit(self.url)
+        return f"{parsed_url.scheme}://{parsed_url.netloc}{self.OIDC_TOKEN_PATH}"
 
     @property
     def url_fileupload(self):
