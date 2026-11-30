@@ -194,6 +194,35 @@ def purge_empty_values(value):
     return value
 
 
+def normalize_unconfirmed_advices(body):
+    """Ramène la réponse de advices/unconfirmed à une liste de références
+    {external_id, advice_request_id, status}.
+
+    Deux formats coexistent (constaté le 2026-11-30) :
+    - le swagger décrit {"references": [{"id", "adviceRequestKey"}]} ;
+    - l'intégration renvoie [{"externalId", "externalAdviceId", "status"}].
+    Les deux sont acceptés tant que Focus n'a pas indiqué lequel fait foi.
+    Tout autre format lève une erreur : renvoyer une liste vide ferait croire
+    au workflow qu'aucun avis n'attend, ce qui est pire qu'un échec visible."""
+    if isinstance(body, list):
+        references = body
+    elif isinstance(body, dict) and isinstance(body.get("references"), list):
+        references = body["references"]
+    else:
+        raise APIError("format inattendu de la liste des avis Focus", data=body)
+    return [
+        {
+            "external_id": reference.get("externalId", reference.get("id")),
+            "advice_request_id": reference.get(
+                "externalAdviceId", reference.get("adviceRequestKey")
+            ),
+            "status": reference.get("status"),
+        }
+        for reference in references
+        if isinstance(reference, dict)
+    ]
+
+
 class Focus(BaseResource):
     """
     Connecteur iMio - Focus
@@ -690,18 +719,7 @@ class Focus(BaseResource):
                 "Focus a refusé la liste des avis (HTTP %s)" % response.status_code,
                 data=_json_body(response),
             )
-        body = _json_body(response)
-        references = body.get("references") if isinstance(body, dict) else None
-        return {
-            "data": [
-                {
-                    "external_id": reference.get("id"),
-                    "advice_request_id": reference.get("adviceRequestKey"),
-                }
-                for reference in (references or [])
-                if isinstance(reference, dict)
-            ]
-        }
+        return {"data": normalize_unconfirmed_advices(_json_body(response))}
 
     @endpoint(
         name="get-advice",
