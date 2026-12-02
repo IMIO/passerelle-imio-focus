@@ -268,6 +268,15 @@ class Focus(BaseResource):
         ),
     )
 
+    debug = models.BooleanField(
+        default=False,
+        verbose_name="Mode debug",
+        help_text=(
+            "Joint le payload envoyé (données personnelles comprises) aux erreurs "
+            "renvoyées par Focus. À ne pas activer en production."
+        ),
+    )
+
     api_description = "Connecteur iMio - Focus"
     category = "Connecteurs iMio"
 
@@ -280,6 +289,13 @@ class Focus(BaseResource):
 
     class Meta:
         verbose_name = "Connecteur Focus"
+
+    def _error_data(self, focus_error, payload):
+        """Données jointes à une APIError : le payload envoyé n'y figure qu'en mode debug."""
+        data = {"focus_error": focus_error}
+        if self.debug:
+            data["sent_payload"] = payload
+        return data
 
     @property
     def url_api(self):
@@ -408,7 +424,7 @@ class Focus(BaseResource):
                 error_body = response.text
             raise APIError(
                 "Focus a refusé le happening (HTTP %s)" % response.status_code,
-                data={"focus_error": error_body, "sent_payload": payload},
+                data=self._error_data(error_body, payload),
             )
         return {"status": response.status_code, "body": response.text}
 
@@ -703,7 +719,7 @@ class Focus(BaseResource):
         if not response.ok:
             raise APIError(
                 "Focus a refusé la demande d'avis (HTTP %s)" % response.status_code,
-                data={"focus_error": _json_body(response), "sent_payload": payload},
+                data=self._error_data(_json_body(response), payload),
             )
         return {"status": "created", "advice_request_id": advice_request_id}
 
