@@ -1,20 +1,107 @@
 import base64
 import datetime
+import hashlib
 import json
+import mimetypes
 import re
 import time
 import urllib.parse
 import uuid
 from zoneinfo import ZoneInfo
 
+import requests
 from django.db import models
-from passerelle.base.models import BaseResource
+from django.utils import timezone
+from passerelle.base.models import BaseResource, SkipJob
 from passerelle.utils.api import endpoint
 from passerelle.utils.jsonresponse import APIError
 from passerelle.utils.http_authenticators import TokenAuth
 
 
 _BRUSSELS_TZ = ZoneInfo("Europe/Brussels")
+
+# Types MIME acceptés par attachmentHandler (enum du swagger) : tout autre
+# fichier est refusé par Focus, on l'écarte donc avant de tenter l'envoi.
+FOCUS_MIME_TYPES = frozenset(
+    [
+        "application/pdf",
+        "image/bmp",
+        "image/jpeg",
+        "image/png",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+        "application/vnd.ms-word.document.macroEnabled.12",
+        "application/vnd.ms-word.template.macroEnabled.12",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+        "application/vnd.ms-excel.sheet.macroEnabled.12",
+        "application/vnd.ms-excel.template.macroEnabled.12",
+        "application/vnd.ms-excel.addin.macroEnabled.12",
+        "application/vnd.ms-excel.sheet.binary.macroEnabled.12",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.openxmlformats-officedocument.presentationml.template",
+        "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+        "application/vnd.ms-powerpoint.addin.macroEnabled.12",
+        "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
+        "application/vnd.ms-powerpoint.template.macroEnabled.12",
+        "application/vnd.ms-powerpoint.slideshow.macroEnabled.12",
+    ]
+)
+
+
+class TemporaryError(APIError):
+    """Échec probablement passager (réseau, 5xx, 429) : une tâche de fond peut
+    retenter plus tard, contrairement à un refus (4xx) qui se reproduirait."""
+
+
+def _is_temporary_status(status_code):
+    return status_code >= 500 or status_code == 429
+
+
+def find_files(value, path=None, results=None):
+    """Parcourt une demande w.c.s. (JSON) et renvoie [(chemin, fichier)] pour
+    chaque fichier dont le contenu est inclus (clé content_is_base64). Le chemin
+    (liste de clés/indices) permet de retrouver le fichier plus tard."""
+    if path is None:
+        path = []
+    if results is None:
+        results = []
+    if isinstance(value, dict):
+        if value.get("content_is_base64") and "content" in value:
+            results.append((path, value))
+        for key, item in value.items():
+            find_files(item, path + [key], results)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            find_files(item, path + [index], results)
+    return results
+
+
+def get_at_path(value, path):
+    for key in path:
+        try:
+            value = value[key]
+        except (KeyError, IndexError, TypeError):
+            return None
+    return value
+
+
+def file_sha256(file_obj):
+    return hashlib.sha256(file_obj["content"].encode()).hexdigest()
+
+
+def resolve_mime_type(content_type, filename):
+    """Type MIME accepté par Focus, ou None. w.c.s. renvoie parfois
+    application/octet-stream : on se rabat alors sur l'extension du fichier."""
+    if content_type in FOCUS_MIME_TYPES:
+        return content_type
+    guessed, dummy = mimetypes.guess_type(filename or "")
+    if guessed in FOCUS_MIME_TYPES:
+        return guessed
+    return None
 # datetime ISO sans information de fuseau (ni 'Z' ni offset)
 _NAIVE_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?$")
 
@@ -277,6 +364,22 @@ class Focus(BaseResource):
         ),
     )
 
+    wcs_api_username = models.CharField(
+        max_length=255,
+        blank=True,
+        verbose_name="Identifiant de l'accès API w.c.s.",
+        help_text=(
+            "Accès API déclaré dans w.c.s., autorisé à lire les demandes : sert à "
+            "récupérer les fichiers d'une demande pour les joindre au happening."
+        ),
+    )
+
+    wcs_api_password = models.CharField(
+        max_length=255,
+        blank=True,
+        verbose_name="Clé de l'accès API w.c.s.",
+    )
+
     api_description = "Connecteur iMio - Focus"
     category = "Connecteurs iMio"
 
@@ -511,19 +614,54 @@ class Focus(BaseResource):
         except (ValueError, TypeError) as e:
             raise APIError("invalid base64 in 'pdf_base64': %s" % e, http_status=400)
 
-        # Étape 1 : demander un handler d'upload à Focus.
-        # createdOn et id sont marqués optionnels dans le swagger mais exigés par Focus.
-        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        handler_resp = self.requests.post(
-            f"{self.url_oo_app}/happenings/{self.provider}/{external_id}/attachmentHandler",
-            json={
-                "id": str(data.get("id") or uuid.uuid4().hex),
-                "fileName": filename or "demande.pdf",
-                "mimeType": mime_type or "application/pdf",
+        return self._upload_attachment(
+            external_id,
+            pdf_bytes,
+            filename=filename or "demande.pdf",
+            mime_type=mime_type or "application/pdf",
+            metadata={
+                "id": data.get("id"),
                 "description": data.get("description", ""),
                 "type": data.get("type", "plan"),
                 "author": data.get("author", ""),
-                "createdOn": data.get("created_on") or now_iso,
+                "created_on": data.get("created_on"),
+            },
+        )
+
+    def _focus_request(self, method, url, **kwargs):
+        """Appel à Focus ; une erreur réseau devient une TemporaryError."""
+        try:
+            return getattr(self.requests, method)(url, **kwargs)
+        except requests.RequestException as e:
+            raise TemporaryError("Focus injoignable : %s" % e)
+
+    @staticmethod
+    def _focus_error(response, message, data=None):
+        error_class = TemporaryError if _is_temporary_status(response.status_code) else APIError
+        return error_class(message, data=data)
+
+    def _upload_attachment(
+        self, external_id, content, filename, mime_type, metadata, wait_attempts=5, wait_delay=0.5
+    ):
+        """Joint un fichier à un happening (flux Focus en 5 étapes).
+
+        Lève TemporaryError sur un échec passager (réseau, 5xx, 429), APIError
+        sur un refus. wait_attempts/wait_delay bornent l'attente de l'état
+        "completed" : courte pour un appel synchrone, plus longue en tâche de fond."""
+        # Étape 1 : demander un handler d'upload à Focus.
+        # createdOn et id sont marqués optionnels dans le swagger mais exigés par Focus.
+        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        handler_resp = self._focus_request(
+            "post",
+            f"{self.url_oo_app}/happenings/{self.provider}/{external_id}/attachmentHandler",
+            json={
+                "id": str(metadata.get("id") or uuid.uuid4().hex),
+                "fileName": filename,
+                "mimeType": mime_type,
+                "description": metadata.get("description") or "",
+                "type": metadata.get("type") or "plan",
+                "author": metadata.get("author") or "",
+                "createdOn": metadata.get("created_on") or now_iso,
             },
         )
         if not handler_resp.ok:
@@ -531,7 +669,8 @@ class Focus(BaseResource):
                 error_body = handler_resp.json()
             except ValueError:
                 error_body = handler_resp.text
-            raise APIError(
+            raise self._focus_error(
+                handler_resp,
                 "Focus a refusé la demande de handler (HTTP %s)" % handler_resp.status_code,
                 data=error_body,
             )
@@ -541,12 +680,14 @@ class Focus(BaseResource):
         # media. Le corps attendu est la réponse complète de l'étape 1, et la
         # réponse porte le fileupload.id — le seul identifiant que fileupload/v1
         # accepte (le handler.id, opaque, n'en est pas un).
-        fileupload_resp = self.requests.post(
+        fileupload_resp = self._focus_request(
+            "post",
             f"{self.url_tenant}media/v1/attachments/file_upload",
             json=handler,
         )
         if not fileupload_resp.ok:
-            raise APIError(
+            raise self._focus_error(
+                fileupload_resp,
                 "Focus a refusé la création du ticket d'upload (HTTP %s)"
                 % fileupload_resp.status_code,
                 data={"focus_error": _json_body(fileupload_resp), "handler": handler},
@@ -563,11 +704,13 @@ class Focus(BaseResource):
         quoted_upload_id = urllib.parse.quote(str(upload_id), safe="")
 
         # Étape 3 : URL d'upload signée, valable 60 secondes.
-        loc_resp = self.requests.get(
+        loc_resp = self._focus_request(
+            "get",
             f"{self.url_fileupload}/uploads/{quoted_upload_id}/upload_location",
         )
         if not loc_resp.ok:
-            raise APIError(
+            raise self._focus_error(
+                loc_resp,
                 "Échec récupération de l'upload_location (HTTP %s)" % loc_resp.status_code,
                 data={"focus_error": _json_body(loc_resp), "upload_id": upload_id},
             )
@@ -587,13 +730,15 @@ class Focus(BaseResource):
         upload_url = f"{self.url_fileupload}/{upload_path}"
         if parsed_location.query:
             upload_url += "?" + parsed_location.query
-        put_resp = self.requests.put(
+        put_resp = self._focus_request(
+            "put",
             upload_url,
-            data=pdf_bytes,
+            data=content,
             headers={"Content-Type": "application/octet-stream"},
         )
         if not put_resp.ok:
-            raise APIError(
+            raise self._focus_error(
+                put_resp,
                 "Échec de l'upload du binaire (HTTP %s)" % put_resp.status_code,
                 data={"focus_error": put_resp.text, "upload_url": upload_url},
             )
@@ -603,10 +748,17 @@ class Focus(BaseResource):
         # intermédiaire et de conclure trop vite que tout s'est bien passé.
         state = None
         failure = None
-        for attempt in range(5):
+        for attempt in range(wait_attempts):
             if attempt:
-                time.sleep(0.5)
-            status_resp = self.requests.get(f"{self.url_fileupload}/uploads/{quoted_upload_id}")
+                time.sleep(wait_delay)
+            # Le binaire est déjà chez Focus : une erreur passagère ici ne doit
+            # pas faire retenter tout l'envoi (doublon), on interroge à nouveau.
+            try:
+                status_resp = self._focus_request(
+                    "get", f"{self.url_fileupload}/uploads/{quoted_upload_id}"
+                )
+            except TemporaryError:
+                continue
             if not status_resp.ok:
                 continue
             status_body = _json_body(status_resp)
@@ -633,6 +785,208 @@ class Focus(BaseResource):
             "upload_status": put_resp.status_code,
             "state": state,
         }
+
+    # --- Fichiers d'une demande w.c.s. --------------------------------------
+
+    # Une tâche de fond retente un envoi en échec passager toutes les 10 minutes,
+    # pendant 24 heures au plus.
+    ATTACHMENT_RETRY_DELAY = 600
+    ATTACHMENT_RETRY_LIFETIME = datetime.timedelta(hours=24)
+    # Paramètres w.c.s. qui désignent les fichiers à envoyer (comme iA.Délib).
+    FILES_KEYS = ("simple_files", "blocs_of_files", "workflow_files")
+
+    def _fetch_wcs_demand(self, api_url):
+        """Lit une demande w.c.s. (fichiers compris) avec l'accès API du connecteur."""
+        if not (self.wcs_api_username and self.wcs_api_password):
+            raise APIError("accès API w.c.s. non configuré dans le connecteur", http_status=400)
+        try:
+            response = self.requests.get(
+                api_url,
+                auth=(self.wcs_api_username, self.wcs_api_password),
+                headers={"Accept": "application/json"},
+            )
+        except requests.RequestException as e:
+            raise TemporaryError("w.c.s. injoignable : %s" % e)
+        if not response.ok:
+            error_class = TemporaryError if _is_temporary_status(response.status_code) else APIError
+            raise error_class(
+                "w.c.s. a refusé la lecture de la demande (HTTP %s)" % response.status_code,
+                data={"api_url": api_url, "wcs_error": _json_body(response)},
+            )
+        demand = _json_body(response)
+        if not isinstance(demand, dict):
+            raise APIError("réponse w.c.s. inattendue", data={"api_url": api_url})
+        return demand
+
+    def _wcs_field_labels(self, api_url):
+        """Libellés des champs (varname → libellé) d'après le schéma w.c.s. du
+        formulaire, pour décrire chaque pièce jointe. Au mieux : {} si
+        indisponible, la description se rabat alors sur le nom de variable."""
+        match = re.match(r"^(?P<base>.*/api/)(?P<kind>forms|cards)/(?P<slug>[^/]+)/[^/]+/?$", api_url)
+        if not match:
+            return {}
+        if match.group("kind") == "forms":
+            schema_url = "%sformdefs/%s/schema" % (match.group("base"), match.group("slug"))
+        else:
+            schema_url = "%scards/%s/@schema" % (match.group("base"), match.group("slug"))
+        try:
+            response = self.requests.get(
+                schema_url,
+                auth=(self.wcs_api_username, self.wcs_api_password),
+                headers={"Accept": "application/json"},
+            )
+            schema = response.json() if response.ok else {}
+        except (requests.RequestException, ValueError):
+            return {}
+        labels = {}
+        workflow_fields = (schema.get("workflow") or {}).get("fields") or []
+        for field in (schema.get("fields") or []) + workflow_fields:
+            if isinstance(field, dict) and field.get("varname") and field.get("label"):
+                labels.setdefault(field["varname"], field["label"])
+        return labels
+
+    @staticmethod
+    def _select_files(demand, selection):
+        """Fichiers de la demande à envoyer, sous forme [(chemin, fichier)].
+
+        Sans sélection, tous les fichiers de la demande. Sinon, uniquement ceux
+        des champs nommés (même convention qu'iA.Délib) : simple_files et
+        blocs_of_files désignent des champs du formulaire (fichier ou bloc),
+        workflow_files des champs de workflow. Les doublons (même contenu,
+        présent à plusieurs endroits du JSON) ne sont gardés qu'une fois."""
+        roots = []
+        for key in ("simple_files", "blocs_of_files"):
+            for name in selection.get(key) or []:
+                roots.append(["fields", name])
+                roots.append(["fields", "%s_raw" % name])
+        for name in selection.get("workflow_files") or []:
+            roots.append(["workflow", "fields", name])
+            roots.append(["workflow", "fields", "%s_raw" % name])
+        if not any(selection.get(key) for key in Focus.FILES_KEYS):
+            roots = [[]]
+
+        files = []
+        seen = set()
+        for root in roots:
+            for path, file_obj in find_files(get_at_path(demand, root), root):
+                digest = file_sha256(file_obj)
+                if digest not in seen:
+                    seen.add(digest)
+                    files.append((path, file_obj, digest))
+        return files
+
+    @staticmethod
+    def _field_name(path):
+        """Nom de variable du champ qui porte le fichier, d'après son chemin."""
+        names = [p for p in path if isinstance(p, str) and p not in ("fields", "workflow")]
+        name = names[0] if names else ""
+        return name[: -len("_raw")] if name.endswith("_raw") else name
+
+    @endpoint(
+        name="add-form-attachments",
+        methods=["post"],
+        perm="can_access",
+        description="Joindre les fichiers d'une demande w.c.s. à un happening",
+        long_description=(
+            "Lit la demande w.c.s. (accès API du connecteur), puis programme une tâche "
+            "de fond par fichier pour le joindre au happening. Body attendu : "
+            "{\"external_id\": \"...\", \"api_url\": \"{{ form_api_url }}\"}. "
+            "Optionnel : simple_files, blocs_of_files, workflow_files (listes de noms "
+            "de variables ; tous les fichiers de la demande si aucune n'est fournie), "
+            "type (défaut \"document\"), author. Un fichier déjà programmé pour ce "
+            "happening n'est pas renvoyé ; un type de fichier refusé par Focus est ignoré."
+        ),
+        display_order=4,
+        display_category="Happenings",
+    )
+    def add_form_attachments(self, request):
+        try:
+            data = json.loads(request.body)
+        except ValueError as e:
+            raise APIError("could not decode body to json: %s" % e, http_status=400)
+        external_id = data.get("external_id")
+        api_url = data.get("api_url")
+        if not external_id:
+            raise APIError("missing 'external_id'", http_status=400)
+        if not api_url:
+            raise APIError("missing 'api_url'", http_status=400)
+        for key in self.FILES_KEYS:
+            if isinstance(data.get(key), str):
+                # w.c.s. peut envoyer « a,b » plutôt qu'une liste.
+                data[key] = [name.strip() for name in data[key].split(",") if name.strip()]
+
+        demand = self._fetch_wcs_demand(api_url)
+        files = self._select_files(demand, data)
+        labels = self._wcs_field_labels(api_url) if files else {}
+        deadline = (timezone.now() + self.ATTACHMENT_RETRY_LIFETIME).isoformat()
+
+        queued, already_queued, skipped = [], [], []
+        for path, file_obj, digest in files:
+            filename = file_obj.get("filename") or "document"
+            mime_type = resolve_mime_type(file_obj.get("content_type"), filename)
+            if not mime_type:
+                skipped.append({"filename": filename, "content_type": file_obj.get("content_type")})
+                continue
+            natural_id = "attachment:%s:%s" % (external_id, digest)
+            if self.jobs_set().filter(natural_id=natural_id).exclude(status="failed").exists():
+                already_queued.append(filename)
+                continue
+            field_name = self._field_name(path)
+            self.add_job(
+                "send_form_attachment",
+                natural_id=natural_id,
+                external_id=external_id,
+                api_url=api_url,
+                path=path,
+                sha256=digest,
+                filename=filename,
+                mime_type=mime_type,
+                metadata={
+                    "description": (labels.get(field_name) or field_name)[:1000],
+                    "type": data.get("type") or "document",
+                    "author": data.get("author") or "",
+                },
+                deadline=deadline,
+            )
+            queued.append(filename)
+        return {"data": {"queued": queued, "already_queued": already_queued, "skipped": skipped}}
+
+    def send_form_attachment(
+        self, external_id, api_url, path, sha256, filename, mime_type, metadata, deadline
+    ):
+        """Tâche de fond : relit la demande w.c.s. et joint un fichier au happening.
+
+        Seules des références sont stockées dans la tâche, jamais le contenu :
+        le fichier est relu dans w.c.s. au moment de l'envoi. Un échec passager
+        est retenté jusqu'à l'échéance ; un refus fait échouer la tâche."""
+        try:
+            demand = self._fetch_wcs_demand(api_url)
+            file_obj = get_at_path(demand, path)
+            if not isinstance(file_obj, dict) or "content" not in file_obj or file_sha256(file_obj) != sha256:
+                # Le fichier a pu changer de place dans le JSON : on le cherche par contenu.
+                file_obj = next(
+                    (f for dummy, f in find_files(demand) if file_sha256(f) == sha256),
+                    None,
+                )
+            if file_obj is None:
+                raise APIError(
+                    "fichier introuvable dans la demande w.c.s.",
+                    data={"filename": filename, "api_url": api_url},
+                )
+            result = self._upload_attachment(
+                external_id,
+                base64.b64decode(file_obj["content"]),
+                filename=filename,
+                mime_type=mime_type,
+                metadata=metadata,
+                wait_attempts=30,
+                wait_delay=2,
+            )
+        except TemporaryError:
+            if timezone.now() < datetime.datetime.fromisoformat(deadline):
+                raise SkipJob(after_timestamp=self.ATTACHMENT_RETRY_DELAY)
+            raise
+        return {"status_info": {"filename": filename, "upload_id": result["upload_id"]}}
 
     # --- Demandes d'avis ---------------------------------------------------
 
